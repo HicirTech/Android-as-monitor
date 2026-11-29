@@ -7,7 +7,6 @@ import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -23,16 +22,28 @@ object PacketType {
     const val PONG = 7
     const val FRAME_STATS = 8
     const val KEYFRAME_REQUEST = 9
+    const val CHALLENGE = 10
+    const val WELCOME = 11
+    const val GOODBYE = 12
+    // Sent by screens that show a frame some time after they have it, which this app does not.
+    const val FRAME_ARRIVED = 13
 }
 
 const val FLAG_KEYFRAME = 0x01
 const val STREAM_SOCKET_NAME = "android_usb_monitor"
 const val STREAM_PORT = 27183
+const val CHALLENGE_BYTES = 32
+
+// Why the PC ends a link, as reason= in a Goodbye.
+const val GOODBYE_UNPAIRED = "unpaired"
+const val GOODBYE_BUSY = "busy"
+const val GOODBYE_PAUSED = "paused"
+const val GOODBYE_STOPPED = "stopped"
+const val GOODBYE_FAILED = "failed"
 
 private const val HEADER_BYTES = 16
 private const val RECEIVE_BUFFER_BYTES = 2 * 1024 * 1024
 private const val INPUT_BUFFER_BYTES = 256 * 1024
-private const val ACCEPT_TIMEOUT_MS = 250
 
 class Packet {
     var type = 0
@@ -42,11 +53,27 @@ class Packet {
     var payload = ByteArray(512 * 1024)
 }
 
-class Connection private constructor(stream: InputStream, private val output: OutputStream, private val closeSocket: () -> Unit) {
+fun parseKeyValues(text: String): Map<String, String> =
+    text.lineSequence().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+
+class Connection private constructor(
+    stream: InputStream,
+    private val output: OutputStream,
+    val overNetwork: Boolean,
+    private val applyReadTimeout: (Int) -> Unit,
+    private val closeSocket: () -> Unit,
+) {
     private val input = DataInputStream(BufferedInputStream(stream, INPUT_BUFFER_BYTES))
     private val headerIn = ByteArray(HEADER_BYTES)
     private val headerInView = ByteBuffer.wrap(headerIn).order(ByteOrder.LITTLE_ENDIAN)
     private val sendLock = Any()
+
+    /** How long a read may wait for data before it throws; 0 waits forever. */
+    var readTimeoutMs = 0
+        set(value) {
+            field = value
+            applyReadTimeout(value)
+        }
 
     fun read(packet: Packet) {
         input.readFully(headerIn)
@@ -78,7 +105,7 @@ class Connection private constructor(stream: InputStream, private val output: Ou
             val socket = LocalSocket()
             socket.connect(LocalSocketAddress(STREAM_SOCKET_NAME))
             socket.receiveBufferSize = RECEIVE_BUFFER_BYTES
-            return Connection(socket.inputStream, socket.outputStream) {
+            return Connection(socket.inputStream, socket.outputStream, overNetwork = false, { socket.soTimeout = it }) {
                 // Closing a LocalSocket alone does not wake a thread blocked reading from it.
                 runCatching { socket.shutdownInput() }
                 runCatching { socket.shutdownOutput() }
@@ -86,25 +113,16 @@ class Connection private constructor(stream: InputStream, private val output: Ou
             }
         }
 
+        fun connect(address: InetSocketAddress, timeoutMs: Int): Connection {
+            // Set before connecting, because the window is negotiated from it.
+            val socket = Socket().apply { receiveBufferSize = RECEIVE_BUFFER_BYTES }
+            runCatching { socket.connect(address, timeoutMs) }.onFailure { socket.close() }.getOrThrow()
+            return over(socket)
+        }
+
         fun over(socket: Socket): Connection {
             socket.tcpNoDelay = true
-            return Connection(socket.inputStream, socket.outputStream) { runCatching { socket.close() } }
+            return Connection(socket.inputStream, socket.outputStream, overNetwork = true, { socket.soTimeout = it }) { runCatching { socket.close() } }
         }
     }
-}
-
-// The phone's end of a Wi-Fi link. The phone listens so that Windows needs no inbound firewall rule.
-class ConnectionListener(address: InetSocketAddress) : AutoCloseable {
-    private val server = ServerSocket().apply {
-        reuseAddress = true
-        // Set before binding, because accepted sockets negotiate their window from it.
-        receiveBufferSize = RECEIVE_BUFFER_BYTES
-        soTimeout = ACCEPT_TIMEOUT_MS
-        bind(address)
-    }
-
-    // Throws SocketTimeoutException when no PC came, so that a stopped session is not left waiting for one.
-    fun accept() = Connection.over(server.accept())
-
-    override fun close() = server.close()
 }

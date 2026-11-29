@@ -14,6 +14,11 @@ import kotlin.system.exitProcess
 private const val HEADER_BYTES = 16
 private const val JOIN_TIMEOUT_MS = 5000L
 private const val READER_BLOCKS_AFTER_MS = 100L
+private const val CONNECT_TIMEOUT_MS = 1000
+private const val READ_TIMEOUT_MS = 200
+// Room for a busy build machine to schedule the thread late.
+private const val TIMING_SLACK_MS = 500
+private const val NS_PER_MS = 1_000_000L
 // Larger than a new Packet's buffer, so that it has to grow.
 private const val LARGE_FRAME_BYTES = 600 * 1024
 
@@ -31,15 +36,12 @@ private fun check(condition: Boolean, what: String) {
 private fun freeAddress() = ServerSocket(0, 1, LOOPBACK).use { InetSocketAddress(LOOPBACK, it.localPort) }
 
 private fun withLink(test: (pc: Socket, phone: Connection) -> Unit) {
-    val address = freeAddress()
-    ConnectionListener(address).use { listener ->
-        Socket(address.address, address.port).use { pc ->
-            val phone = listener.accept()
-            try {
-                test(pc, phone)
-            } finally {
-                phone.close()
-            }
+    ServerSocket(0, 1, LOOPBACK).use { server ->
+        val phone = Connection.connect(InetSocketAddress(LOOPBACK, server.localPort), CONNECT_TIMEOUT_MS)
+        try {
+            server.accept().use { pc -> test(pc, phone) }
+        } finally {
+            phone.close()
         }
     }
 }
@@ -68,24 +70,6 @@ private fun aPacketToThePcIsFramedTheSameWay() = withLink { pc, phone ->
     check(received.copyOfRange(HEADER_BYTES, received.size).contentEquals(payload), "and then the payload")
 }
 
-private fun aStoppedSessionIsNotLeftWaitingForAPc() {
-    val address = freeAddress()
-    ConnectionListener(address).use { listener ->
-        var waited: Result<Connection>? = null
-        val waiter = thread(isDaemon = true) { waited = runCatching { listener.accept() } }
-        waiter.join(JOIN_TIMEOUT_MS)
-        check(waited?.exceptionOrNull() is SocketTimeoutException, "waiting for a PC ends, so that the session can see it was stopped")
-        if (waiter.isAlive) {
-            return@use
-        }
-        Socket(address.address, address.port).use {
-            val phone = runCatching { listener.accept() }
-            check(phone.isSuccess, "and a PC that comes after that still connects")
-            phone.getOrNull()?.close()
-        }
-    }
-}
-
 private fun closingWakesAThreadBlockedReading() = withLink { _, phone ->
     val reader = thread(isDaemon = true) { runCatching { phone.read(Packet()) } }
     Thread.sleep(READER_BLOCKS_AFTER_MS)
@@ -99,22 +83,30 @@ private fun aPcThatLeavesEndsTheRead() = withLink { pc, phone ->
     check(runCatching { phone.read(Packet()) }.exceptionOrNull() is EOFException, "a PC that leaves ends the read, so that the session waits for the next one")
 }
 
-private fun theNextSessionCanListenOnTheSamePort() {
-    val address = freeAddress()
-    ConnectionListener(address).use { listener ->
-        Socket(address.address, address.port).use { listener.accept().close() }
-    }
-    val again = runCatching { ConnectionListener(address).close() }
-    check(again.isSuccess, "the port is free again right after a session used it: ${again.exceptionOrNull()}")
+private fun aSilentLinkEndsTheReadOnceItsTimeoutPasses() = withLink { _, phone ->
+    phone.readTimeoutMs = READ_TIMEOUT_MS
+    val startNs = System.nanoTime()
+    val ended = runCatching { phone.read(Packet()) }.exceptionOrNull()
+    val waitedMs = (System.nanoTime() - startNs) / NS_PER_MS
+    check(ended is SocketTimeoutException, "a PC that falls silent ends the read, so that the screen does not keep its last frame forever")
+    check(waitedMs in READ_TIMEOUT_MS until JOIN_TIMEOUT_MS, "and only once the timeout passed: $waitedMs ms")
+}
+
+private fun connectGivesUpWithinItsTimeoutWhenNothingListens() {
+    val startNs = System.nanoTime()
+    val dialled = runCatching { Connection.connect(freeAddress(), CONNECT_TIMEOUT_MS).close() }
+    val waitedMs = (System.nanoTime() - startNs) / NS_PER_MS
+    check(dialled.isFailure, "dialling a PC that is not there fails, so that the screen tries the next one")
+    check(waitedMs <= CONNECT_TIMEOUT_MS + TIMING_SLACK_MS, "and within the connect timeout: $waitedMs ms")
 }
 
 fun main() {
     aPacketFromThePcArrivesWhole()
     aPacketToThePcIsFramedTheSameWay()
-    aStoppedSessionIsNotLeftWaitingForAPc()
     closingWakesAThreadBlockedReading()
     aPcThatLeavesEndsTheRead()
-    theNextSessionCanListenOnTheSamePort()
+    aSilentLinkEndsTheReadOnceItsTimeoutPasses()
+    connectGivesUpWithinItsTimeoutWhenNothingListens()
     if (failures > 0) {
         println("$failures wire checks failed")
         exitProcess(1)

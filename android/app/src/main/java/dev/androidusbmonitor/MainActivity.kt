@@ -3,6 +3,7 @@ package dev.androidusbmonitor
 import android.app.Activity
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.net.wifi.WifiManager
@@ -10,6 +11,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -23,8 +27,9 @@ import android.widget.TextView
 
 private const val MODE_SWITCH_TIMEOUT_MS = 1500L
 private const val DEFAULT_AUDIO_SAMPLE_RATE = 48000
-private const val EXTRA_WIFI = "wifi"
 private const val WIFI_LOCK_TAG = "AndroidUsbMonitor"
+// The pairing code is copied by eye, on a TV from across the room.
+private const val PAIRING_CODE_SCALE = 2.5f
 
 class MainActivity : Activity(), SurfaceHolder.Callback, DisplayManager.DisplayListener {
     private lateinit var surfaceView: SurfaceView
@@ -37,23 +42,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback, DisplayManager.DisplayL
     private var hasWindowFocus = false
     private var modeSettled = false
     private var session: StreamSession? = null
-    private var wifiLock: WifiManager.WifiLock? = null
-    private val overWifi get() = intent.getBooleanExtra(EXTRA_WIFI, false)
+    private lateinit var wifiLock: WifiManager.WifiLock
+    private lateinit var memory: ScreenMemory
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureWindow()
-        if (overWifi) {
-            // Wi-Fi power save collapses the stream for seconds otherwise. Android applies this only with the app in front and the screen on.
-            wifiLock = getSystemService(WifiManager::class.java).createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WIFI_LOCK_TAG).apply { acquire() }
-        }
+        wifiLock = getSystemService(WifiManager::class.java).createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WIFI_LOCK_TAG)
+        memory = ScreenMemory(this)
 
         surfaceView = SurfaceView(this)
         status = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 20f
             gravity = Gravity.CENTER
+            // Readable from across the room, where a TV's pairing code has to be copied from.
+            typeface = Typeface.MONOSPACE
             text = "Starting"
+            // Focusable as well, so that a TV remote's centre button reaches it.
+            isFocusable = true
+            setOnClickListener { session?.userTapped() }
         }
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -159,16 +167,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback, DisplayManager.DisplayL
             target,
             hello,
             display.presentationDeadlineNanos,
-            overWifi,
             tunnelAudioSession,
-            onStreaming = { mainHandler.post { status.visibility = View.GONE } },
-            onWaiting = {
-                mainHandler.post {
-                    status.visibility = View.VISIBLE
-                    status.text = "${panel.panelWidth} x ${panel.panelHeight} at ${panel.refreshHz} Hz\nWaiting for the PC companion"
-                }
+            memory,
+            onState = { state -> mainHandler.post { show(state, panel) } },
+            onNetworkLink = { up ->
+                // Wi-Fi power save collapses the stream for seconds otherwise. Android applies this only with the app in front and the screen on.
+                if (up) wifiLock.acquire() else wifiLock.release()
             },
         )
+    }
+
+    private fun show(state: ScreenState, panel: PanelSpec) {
+        status.visibility = if (state == ScreenState.Streaming) View.GONE else View.VISIBLE
+        status.text = when (state) {
+            ScreenState.Looking -> "${panel.panelWidth} x ${panel.panelHeight} at ${panel.refreshHz} Hz\nLooking for ${memory.knownPcs().firstOrNull()?.name ?: "the PC"}"
+            is ScreenState.Pairing -> {
+                val code = groupCode(memory.code)
+                val text = "${state.pcName} does not know this screen yet.\nOn that PC, open Android USB Monitor, choose \"Add a screen\" and type\n\n$code"
+                SpannableString(text).apply { setSpan(RelativeSizeSpan(PAIRING_CODE_SCALE), text.length - code.length, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+            }
+            is ScreenState.Starting -> "Starting the monitor on ${state.pcName}"
+            is ScreenState.Busy -> "${state.pcName} is showing on ${state.shownOn}.\nTap to move the monitor here."
+            is ScreenState.Paused -> "${state.pcName} takes no screens right now: it was paused from its tray icon."
+            is ScreenState.Stopped -> "The monitor was stopped on ${state.pcName}.\nTap to connect again."
+            is ScreenState.Failed -> "${state.pcName} could not start the monitor:\n${state.detail}\nTap to try again."
+            ScreenState.Streaming -> ""
+        }
     }
 
     private fun stopSession() {
@@ -179,7 +203,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, DisplayManager.DisplayL
     override fun onDestroy() {
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(this)
         stopSession()
-        wifiLock?.release()
         super.onDestroy()
     }
 }

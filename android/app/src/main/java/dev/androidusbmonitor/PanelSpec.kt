@@ -92,7 +92,7 @@ fun buildHello(context: Context, panel: PanelSpec, surfaceWidth: Int, surfaceHei
     val hevc = findDecoder("video/hevc", panel.panelWidth, panel.panelHeight, fps)
     val avc = findDecoder("video/avc", panel.panelWidth, panel.panelHeight, fps)
     return buildString {
-        appendLine("protocol=1")
+        appendLine("protocol=2")
         appendLine("manufacturer=${Build.MANUFACTURER}")
         appendLine("model=${Build.MODEL}")
         appendLine("deviceId=${stableDeviceId(context)}")
