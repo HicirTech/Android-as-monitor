@@ -5,8 +5,10 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace aum {
@@ -33,6 +35,11 @@ public:
     void OnSent(std::uint64_t frameId, std::int64_t sentNs);
     void OnPhoneStats(std::uint64_t frameId, const FrameStatsPayload& phone);
     void OnPong(std::int64_t pingSentNs, std::int64_t phoneNs, std::int64_t receivedNs);
+    // A time on the screen's clock as this PC's clock has it; nothing until the clocks have been compared.
+    std::optional<std::int64_t> PcTimeOf(std::int64_t phoneNs);
+    // What the link takes for a packet that waits for nothing: the fastest way there and the fastest way back of a ping, halved.
+    // A time from `PcTimeOf` less this is when a packet that was held up nowhere would have left to arrive then.
+    std::int64_t LinkDelayNs();
 
     void PrintSecond(double refreshHz);
     RunSummary Summarize();
@@ -86,8 +93,15 @@ private:
     Rate encodedRate_;
     Rate decodedRate_;
     std::int64_t lastPrintNs_ = 0;
-    std::int64_t bestRttNs_ = INT64_MAX;
-    std::int64_t bestRttAtNs_ = 0;
+    // A ping's way there and its way back, each as the difference of a time on one clock and a time on the other: what the
+    // way took, and what the clocks are apart.
+    struct ClockSample {
+        std::int64_t atNs;
+        std::int64_t thereNs;
+        std::int64_t backNs;
+    };
+    std::deque<ClockSample> clockSamples_;
+    std::int64_t linkDelayNs_ = 0;
     std::int64_t phoneMinusPcNs_ = 0;
     bool keepCaptureTimes_ = false;
     std::map<std::int64_t, std::int64_t> capturedBySchedule_;

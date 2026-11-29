@@ -15,18 +15,15 @@ static EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES OnMonitorQueryTargetModes;
 static EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN OnMonitorAssignSwapChain;
 static EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN OnMonitorUnassignSwapChain;
 
-// Keeps the rational within the 32 bits of DISPLAYCONFIG_RATIONAL; only hSync can get this large and nothing reads it
-// closely, whereas vSync is an exact reduced fraction of the EDID pixel clock.
+// Both terms fit the 32 bits of DISPLAYCONFIG_RATIONAL: a stated rate has a small numerator, and hSync multiplies it by a line
+// count that an EDID holds in 16 bits.
 static DISPLAYCONFIG_RATIONAL ToDisplayRational(aum::Rational value) {
-    while (value.numerator > UINT32_MAX || value.denominator > UINT32_MAX) {
-        value.numerator >>= 1;
-        value.denominator >>= 1;
-    }
     return {static_cast<UINT32>(value.numerator), static_cast<UINT32>(value.denominator)};
 }
 
 static void FillSignalInfo(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& mode, const aum::DetailedTiming& timing, bool isMonitorMode) {
-    const aum::Rational refresh = aum::RefreshRate(timing);
+    // Not the EDID's own fraction of its pixel clock: Windows loses count of that, see kMaxStatedRateNumerator.
+    const aum::Rational refresh = aum::StatedRefreshRate(timing);
 
     mode.totalSize.cx = mode.activeSize.cx = timing.hActive;
     mode.totalSize.cy = mode.activeSize.cy = timing.vActive;

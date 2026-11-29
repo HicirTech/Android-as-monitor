@@ -1,6 +1,7 @@
 #include "panel_spec.h"
 
-#include <sstream>
+#include "key_values.h"
+
 #include <stdexcept>
 
 namespace aum {
@@ -20,14 +21,7 @@ static std::string Optional(const std::map<std::string, std::string>& values, co
 
 PanelSpec ParsePanelSpec(const std::string& hello) {
     PanelSpec spec;
-    std::istringstream lines(hello);
-    std::string line;
-    while (std::getline(lines, line)) {
-        const auto separator = line.find('=');
-        if (separator != std::string::npos) {
-            spec.raw[line.substr(0, separator)] = line.substr(separator + 1);
-        }
-    }
+    spec.raw = ParseKeyValues(hello);
 
     spec.manufacturer = Required(spec.raw, "manufacturer");
     spec.model = Required(spec.raw, "model");

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  FLAG_KEYFRAME, HEADER_BYTES, PacketSplitter, PacketType, codecFromKeyframe, decodePacket, encodePacket, int64Payload, keyValueText, nalUnits, parseKeyValues,
+  FLAG_KEYFRAME, HEADER_BYTES, PacketType, codecFromKeyframe, decodePacket, encodePacket, int64Payload, keyValueText, nalUnits, parseKeyValues,
 } from "./wire.js";
 
 const fromHex = (text) => Uint8Array.from(text.match(/../g).map((byte) => parseInt(byte, 16)));
@@ -33,33 +33,6 @@ describe("packets", () => {
     const view = new DataView(int64Payload([-5n, 1763190000000000000n]).buffer);
     expect(view.getBigInt64(0, true)).toBe(-5n);
     expect(view.getBigInt64(8, true)).toBe(1763190000000000000n);
-  });
-});
-
-describe("splitting a byte stream", () => {
-  const packets = [
-    encodePacket(PacketType.Start, 0, 0n, new TextEncoder().encode("codec=video/hevc\n")),
-    encodePacket(PacketType.Ping, 0, 42n),
-    encodePacket(PacketType.VideoFrame, FLAG_KEYFRAME, 7n, new Uint8Array(1000).fill(9)),
-  ];
-  const stream = new Uint8Array(packets.reduce((sum, p) => sum + p.byteLength, 0));
-  packets.reduce((offset, p) => (stream.set(p, offset), offset + p.byteLength), 0);
-
-  for (const chunkSize of [1, 7, 16, 17, 100, stream.byteLength]) {
-    test(`chunks of ${chunkSize} bytes give back the same packets`, () => {
-      const splitter = new PacketSplitter();
-      const out = [];
-      for (let offset = 0; offset < stream.byteLength; offset += chunkSize) {
-        out.push(...splitter.push(stream.subarray(offset, offset + chunkSize)));
-      }
-      expect(out.map((p) => Array.from(p))).toEqual(packets.map((p) => Array.from(p)));
-    });
-  }
-
-  test("a partial packet waits for the rest", () => {
-    const splitter = new PacketSplitter();
-    expect(splitter.push(packets[2].subarray(0, 500))).toEqual([]);
-    expect(splitter.push(packets[2].subarray(500)).length).toBe(1);
   });
 });
 

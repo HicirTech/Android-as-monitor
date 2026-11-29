@@ -3,9 +3,11 @@
 #include "clock.h"
 #include "commands.h"
 #include "dda_source.h"
+#include "discovery.h"
 #include "edid.h"
 #include "gpu.h"
 #include "gpu_clock_holder.h"
+#include "greeter.h"
 #include "latency_stats.h"
 #include "motion_window.h"
 #include "panel_rate_source.h"
@@ -13,6 +15,8 @@
 #include "pattern_source.h"
 #include "phone_cadence.h"
 #include "phone_layer.h"
+#include "screen_list.h"
+#include "session_handoff.h"
 #include "stream_connection.h"
 #include "tap_source.h"
 #include "tone_source.h"
@@ -36,12 +40,14 @@ namespace {
 
 constexpr const char* kAppPackage = "dev.androidusbmonitor";
 constexpr int kPhoneConnectTimeoutMs = 20000;
-// Someone has to walk to the screen and open the page.
-constexpr int kBrowserConnectTimeoutMs = 15 * 60 * 1000;
+// Someone has to walk to the screen and open its app.
+constexpr std::int64_t kScreenDialTimeoutNs = 15 * 60 * 1'000'000'000ll;
+constexpr int kAcceptPollMs = 250;
 constexpr int kMonitorActiveTimeoutMs = 10000;
 constexpr int kSwapChainTimeoutMs = 5000;
 constexpr int kAudioEndpointSettleMs = 3000;
-constexpr int kPingIntervalMs = 200;
+// Often enough that an answered ping shows within a few frames that the link still carries, whatever the screen reports.
+constexpr int kPingIntervalMs = 50;
 constexpr int kPhoneLayerCheckAfterSeconds = 3;
 constexpr DWORD kLayerSearchIntervalMs = 200;
 constexpr DWORD kScreenSettleSeconds = 3;
@@ -51,6 +57,8 @@ constexpr double kRequiredFpsRatio = 0.99;
 // Composing an indirect display at the panel's own rate, Windows itself loses frames: on one PC about 80 fps for 2 s out of every
 // 12.5 s, with no encoding or link involved. At twice that rate, one frame per panel period always reaches the panel.
 constexpr int kDefaultComposeMultiple = 2;
+// How far the measured link has to move before the session log says so again.
+constexpr double kLinkReportStep = 0.1;
 
 HANDLE stopEvent = nullptr;
 
@@ -82,10 +90,13 @@ bool VerifyNativeMode(const ActiveDisplay& display, const PanelSpec& spec, const
                             std::abs(static_cast<int>(modes[0].frequencyHz) - static_cast<int>(wholeHz)) <= 1;
     check(onlyNative, "only one mode is offered: " + modeList);
 
-    const double windowsHz = display.vSyncDenominator ? static_cast<double>(display.vSyncNumerator) / display.vSyncDenominator : 0;
+    const double windowsHz = display.RefreshHz();
     char refreshText[128];
     sprintf_s(refreshText, "refresh rate: composing at %.5f Hz, Windows %u/%u = %.5f Hz", spec.refreshHz, display.vSyncNumerator, display.vSyncDenominator, windowsHz);
-    check(std::abs(windowsHz - spec.refreshHz) < kRefreshTolerance, refreshText);
+    // A driver from before kMaxStatedRateNumerator passes the EDID's fraction on as it is.
+    const bool statedCompactly = display.vSyncNumerator <= kMaxStatedRateNumerator;
+    check(std::abs(windowsHz - spec.refreshHz) < kRefreshTolerance && statedCompactly,
+          std::string(refreshText) + (statedCompactly ? "" : ": Windows loses count of a fraction this large once the PC has been on for a while; install the current driver with tools\\install-driver.ps1"));
 
     const auto storedEdid = ReadEdidFromRegistry(display.devicePath);
     check(storedEdid == sentEdid, "EDID stored by Windows is byte-identical (" + std::to_string(storedEdid.size()) + " bytes)");
@@ -220,59 +231,22 @@ LUID PreferredRenderAdapter(const Options& options) {
     return *found;
 }
 
-}  // namespace
+// How the screen's link came about, which decides what else the phone can be asked.
+enum class LinkKind {
+    Adb,      // through adb's tunnel, to a phone this PC started the app on
+    Dialled,  // the screen dialled this PC
+};
 
-int RunMonitor(const Options& options) {
-    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    SetConsoleCtrlHandler(OnConsoleControl, TRUE);
-
-    // A browser reaches the stream port through tools/browser-relay.ts. It has no adb, so neither the app launch nor the phone checks apply.
-    const bool forBrowser = options.Text(L"client") == L"browser";
-    std::optional<Adb> adb;
-    if (!forBrowser) {
-        adb.emplace(Adb::Locate(options.Text(L"adb")), Narrow(options.Text(L"serial")));
-    }
-    const std::string port = std::to_string(kStreamPort);
-    const std::string wifiAddress = Narrow(options.Text(L"connect"));
-    const bool overWifi = !wifiAddress.empty();
-    // Over Wi-Fi these checks reach the phone through adb on the same radio, and they stalled the picture for seconds at a time.
-    const bool phoneChecks = !forBrowser && (!overWifi || options.Text(L"phone-checks") == L"on");
-    if (overWifi && !phoneChecks) {
-        std::puts("phone checks off, they stall the picture over Wi-Fi; --phone-checks on runs them");
-    }
-
-    std::optional<StreamListener> listener;
-    if (forBrowser) {
-        listener.emplace(kStreamPort);
-        std::puts("waiting for the browser: start tools\\browser-relay.ts and open its page on the screen...");
-    } else {
-        // A copy left running from an earlier session would otherwise connect first and then be killed by the restart.
-        adb->Run(std::string("shell am force-stop ") + kAppPackage);
-        if (!overWifi) {
-            listener.emplace(kStreamPort);
-            adb->Run("reverse localabstract:" + std::string(kStreamSocketName) + " tcp:" + port);
-        }
-        adb->Run(std::string("shell am start -n ") + kAppPackage + "/.MainActivity" + (overWifi ? " --ez wifi true" : ""));
-        std::puts("waiting for the phone app...");
-    }
-
-    const SOCKET socket = overWifi ? ConnectStream(wifiAddress, kStreamPort, kPhoneConnectTimeoutMs)
-                                   : listener->Accept(forBrowser ? kBrowserConnectTimeoutMs : kPhoneConnectTimeoutMs);
-    if (socket == INVALID_SOCKET) {
-        throw std::runtime_error(forBrowser ? "no browser connected in 15 minutes"
-                                 : overWifi ? "cannot reach the phone app at " + wifiAddress + "; is the address right and the screen unlocked?"
-                                            : "the phone app did not connect; is it installed and the screen unlocked?");
-    }
-    StreamConnection connection(socket);
-
-    const std::string hello = ReadHello(connection);
+// Everything from a screen's hello to the end of its stream. `adb` is null when the phone must not be asked anything through it.
+int Stream(const Options& options, StreamConnection& connection, const std::string& hello, LinkKind linkKind, const Adb* adb) {
+    const bool phoneChecks = adb != nullptr;
     const PanelSpec spec = ParsePanelSpec(hello);
     std::printf("phone: %s %s, panel %ux%u at %.5f Hz, %.1f x %.1f mm\n", spec.manufacturer.c_str(), spec.model.c_str(), spec.width, spec.height, spec.refreshHz, spec.widthMm, spec.heightMm);
     std::printf("decoders: hevc %s (native mode %s), avc %s (native mode %s)\n", spec.hevcDecoder.c_str(), spec.hevcCoversNative ? "rated" : "not rated",
                 spec.avcDecoder.c_str(), spec.avcCoversNative ? "rated" : "not rated");
     std::printf("reported: xdpi %s, ydpi %s, densityDpi %s, modes %s\n", spec.raw.count("xdpi") ? spec.raw.at("xdpi").c_str() : "?", spec.raw.count("ydpi") ? spec.raw.at("ydpi").c_str() : "?",
                 spec.raw.count("densityDpi") ? spec.raw.at("densityDpi").c_str() : "?", spec.raw.count("supportedModes") ? spec.raw.at("supportedModes").c_str() : "?");
-    const std::string usbSpeed = overWifi || forBrowser ? std::string{} : adb->RunOrEmpty("shell cat /sys/class/udc/*/current_speed");
+    const std::string usbSpeed = linkKind == LinkKind::Adb ? adb->RunOrEmpty("shell cat /sys/class/udc/*/current_speed") : std::string{};
     if (!usbSpeed.empty()) {
         std::printf("USB link: %s", usbSpeed.c_str());
     }
@@ -328,8 +302,7 @@ int RunMonitor(const Options& options) {
     const GpuClockHolder clockHolder(*captureAdapter, static_cast<int>(options.Number(L"gpu-hold", DefaultClockHoldCopies(*captureAdapter))));
     std::unique_ptr<FrameSource> source;
     if (sourceName == L"pattern") {
-        const PatternKind pattern = options.Text(L"pattern", L"bands") == L"scroll" ? PatternKind::ScrollingDetail : PatternKind::PixelBands;
-        source = std::make_unique<PatternSource>(gpu, spec.width, spec.height, refresh, pattern);
+        source = std::make_unique<PatternSource>(gpu, spec.width, spec.height, refresh, PatternNamed(options.Text(L"pattern", L"bands")));
     } else if (sourceName != L"dda") {
         // Sharing textures from the session 0 driver host is what can fail on an unseen machine; a picture beats a stop.
         try {
@@ -345,7 +318,7 @@ int RunMonitor(const Options& options) {
     }
     if (monitor && composeMultiple > 1) {
         source = std::make_unique<PanelRateSource>(std::move(source), refresh);
-        std::printf("Windows composes at %.3f Hz, the phone gets one frame per panel period\n", composedSpec.refreshHz);
+        std::printf("Windows composes at %.3f Hz, the phone gets one frame per panel period\n", display->RefreshHz());
     }
 
     FILE* csv = nullptr;
@@ -368,6 +341,13 @@ int RunMonitor(const Options& options) {
         SetEvent(stopEvent);
     };
 
+    // No link is taken to carry the stream: a cable is tested as a network and a proxy are, by the stream itself.
+    std::optional<LinkRateControl> linkRate;
+    if (options.Text(L"follow-link") != L"off") {
+        linkRate.emplace(settings.bitrateBps, refresh);
+        settings.startRates = linkRate->Rates();
+    }
+
     VideoPipeline pipeline(gpu, *source, settings, stats, [&](const EncodedFrame& frame) {
         const bool sent = connection.Send(PacketType::VideoFrame, frame.isKeyframe ? kFlagKeyframe : 0, frame.frameId, frame.data, frame.size);
         if (!sent) {
@@ -375,7 +355,9 @@ int RunMonitor(const Options& options) {
         }
         return sent;
     });
-    std::printf("encoder: %s, %s, %u Mbps\n", Narrow(pipeline.EncoderName()).c_str(), MimeType(settings.codec), settings.bitrateBps / 1'000'000);
+    pipeline.FollowLink(linkRate ? &*linkRate : nullptr);
+    std::printf("encoder: %s, %s, %u Mbps%s\n", Narrow(pipeline.EncoderName()).c_str(), MimeType(settings.codec), settings.bitrateBps / 1'000'000,
+                linkRate ? " at most: the stream tests its link and keeps to what the link carries" : "");
 
     const auto sendAudio = [&](const float* samples, std::uint32_t frames) {
         stats.OnAudio(samples, frames);
@@ -411,13 +393,30 @@ int RunMonitor(const Options& options) {
     WaitForReady(connection);
 
     std::thread reader([&] {
+        // The rate control hears of a frame's arrival once: from a screen that says so at once, and otherwise from the frame's
+        // statistics. A second word about the same frame changes nothing.
+        const auto frameArrived = [&](std::uint64_t frameId, std::int64_t screenNs) {
+            if (!linkRate) {
+                return;
+            }
+            if (const auto arrivedNs = stats.PcTimeOf(screenNs)) {
+                linkRate->OnFrameArrived(frameId, *arrivedNs, stats.LinkDelayNs());
+            }
+        };
         Packet packet;
         while (connection.Read(packet)) {
             const std::int64_t receivedNs = NowNs();
             if (packet.type == PacketType::Pong && packet.payload.size() == sizeof(std::int64_t)) {
                 stats.OnPong(static_cast<std::int64_t>(packet.timestamp), *reinterpret_cast<const std::int64_t*>(packet.payload.data()), receivedNs);
+                if (linkRate) {
+                    linkRate->OnLinkAnswered(static_cast<std::int64_t>(packet.timestamp));
+                }
+            } else if (packet.type == PacketType::FrameArrived && packet.payload.size() == sizeof(std::int64_t)) {
+                frameArrived(packet.timestamp, *reinterpret_cast<const std::int64_t*>(packet.payload.data()));
             } else if (packet.type == PacketType::FrameStats && packet.payload.size() == sizeof(FrameStatsPayload)) {
-                stats.OnPhoneStats(packet.timestamp, *reinterpret_cast<const FrameStatsPayload*>(packet.payload.data()));
+                const auto& phone = *reinterpret_cast<const FrameStatsPayload*>(packet.payload.data());
+                stats.OnPhoneStats(packet.timestamp, phone);
+                frameArrived(packet.timestamp, phone.receivedNs);
             } else if (packet.type == PacketType::KeyframeRequest) {
                 pipeline.RequestKeyframe();
             }
@@ -426,18 +425,44 @@ int RunMonitor(const Options& options) {
     });
 
     std::thread pinger([&] {
-        while (WaitForSingleObject(stopEvent, kPingIntervalMs) == WAIT_TIMEOUT) {
+        // The first one goes out before the first frame, while nothing is in its way, so its round trip is the link's own.
+        do {
             connection.Send(PacketType::Ping, 0, static_cast<std::uint64_t>(NowNs()), nullptr, 0);
-        }
+        } while (WaitForSingleObject(stopEvent, kPingIntervalMs) == WAIT_TIMEOUT);
     });
 
     const double seconds = options.Number(L"seconds", 0);
+    const int reportSeconds = std::max(1, static_cast<int>(options.Number(L"report-seconds", 1)));
     std::thread reporter([&] {
         const std::int64_t startedNs = NowNs();
         int elapsedSeconds = 0;
+        EncoderRates reportedRates = settings.RatesAtStart();
+        std::uint32_t reportedLinkBps = 0;
         while (WaitForSingleObject(stopEvent, 1000) == WAIT_TIMEOUT) {
-            stats.PrintSecond(refresh.value());
-            if (++elapsedSeconds == kPhoneLayerCheckAfterSeconds && phoneChecks) {
+            if (++elapsedSeconds % reportSeconds == 0) {
+                stats.PrintSecond(refresh.value());
+                if (linkRate) {
+                    // Said when it changes, not with every report: what the link was found to carry, and what the stream is given.
+                    const EncoderRates rates = linkRate->Rates();
+                    const std::uint32_t linkBps = linkRate->LinkBps();
+                    const bool linkMoved = std::abs(static_cast<double>(linkBps) - reportedLinkBps) > kLinkReportStep * std::max(linkBps, reportedLinkBps);
+                    if (linkMoved || rates != reportedRates) {
+                        reportedRates = rates;
+                        reportedLinkBps = linkBps;
+                        char carries[64] = "the link carries more than could be measured";
+                        if (linkBps > 0) {
+                            sprintf_s(carries, "the link carries about %.0f Mbps", linkBps / 1e6);
+                        }
+                        std::printf("%s: encoding at %.1f of %u Mbps, a frame is at most %u kB\n", carries, rates.averageBps / 1e6, settings.bitrateBps / 1'000'000,
+                                    rates.largestFrameBits / 8000);
+                    }
+                }
+                const std::string note = connection.TakeScreenNote();
+                if (!note.empty()) {
+                    std::printf("the screen says %s\n", note.c_str());
+                }
+            }
+            if (elapsedSeconds == kPhoneLayerCheckAfterSeconds && phoneChecks) {
                 ReportPhoneLayer(*adb);
             }
             if (seconds > 0 && static_cast<double>(NowNs() - startedNs) / 1e9 >= seconds) {
@@ -455,22 +480,33 @@ int RunMonitor(const Options& options) {
 
     // Fixed-length runs are the frame rate test, so they need a desktop that changes every frame.
     std::unique_ptr<MotionWindow> motion;
-    if (seconds > 0 && display) {
-        motion = std::make_unique<MotionWindow>(*captureAdapter, display->desktopRect);
+    // The threads above are running, so what fails from here on has to wait until they are stopped and joined.
+    std::string failure;
+    try {
+        if (seconds > 0 && display) {
+            motion = std::make_unique<MotionWindow>(*captureAdapter, display->desktopRect);
+        }
+        if (audioCapture) {
+            audioCapture->Start();
+        }
+        if (tone) {
+            tone->Start();
+        }
+        pipeline.Run(stopEvent);
+    } catch (const std::exception& error) {
+        failure = error.what();
     }
-    if (audioCapture) {
-        audioCapture->Start();
-    }
-    if (tone) {
-        tone->Start();
-    }
-
-    pipeline.Run(stopEvent);
 
     motion.reset();
     audioCapture.reset();
     tone.reset();
     SetEvent(stopEvent);
+    if (!failure.empty()) {
+        SendGoodbye(connection, PcName(), kGoodbyeFailed, failure);
+    } else if (!linkLost) {
+        // Ended on this PC, by its user or by a test run's time: the screen should wait for a tap, not dial again at once.
+        SendGoodbye(connection, PcName(), kGoodbyeStopped);
+    }
     connection.Close();
     if (presentSampler.joinable()) {
         presentSampler.join();
@@ -478,6 +514,9 @@ int RunMonitor(const Options& options) {
     reporter.join();
     pinger.join();
     reader.join();
+    if (!failure.empty()) {
+        throw std::runtime_error(failure);
+    }
 
     const RunSummary summary = stats.Summarize();
     std::printf("captured %.1f fps, encoded %.1f fps, decoded %.1f fps, %.1f Mbps, dropped before encode %llu, skipped by the phone %llu\n", summary.capturedFps, summary.encodedFps,
@@ -490,9 +529,101 @@ int RunMonitor(const Options& options) {
         std::fclose(csv);
     }
     if (linkLost && seconds <= 0) {
-        std::puts(forBrowser ? "the browser disconnected" : "the phone disconnected");
+        std::puts("the screen disconnected");
     }
     return 0;
+}
+
+// Streams, and when that fails tells a screen that is still there why.
+int StreamOrSayWhy(const Options& options, StreamConnection& connection, const std::string& hello, LinkKind linkKind, const Adb* adb) {
+    try {
+        return Stream(options, connection, hello, linkKind, adb);
+    } catch (const std::exception& error) {
+        SendGoodbye(connection, PcName(), kGoodbyeFailed, error.what());
+        throw;
+    }
+}
+
+// Lets in the first paired screen that dials this PC, as `serve` does, but leaves the stream to this process, so that a test run's
+// options and measurements apply. Null when the run was stopped while it waited.
+std::unique_ptr<StreamConnection> WaitForADiallingScreen(const Options& options, std::string& hello) {
+    const std::filesystem::path state = StateFolderFor(options);
+    ScreenList screens(state / L"screens.txt");
+    const std::string pcName = PcName();
+    const std::string pcId = PcId(state);
+    const Greeter greeter(screens, pcName, pcId);
+    StreamListener listener(kStreamPort, ListenOn::Network);
+    const FindResponder responder(kStreamPort, ListenOn::Network, FindReply(pcName, pcId, kStreamPort));
+    std::puts("waiting for a paired screen to open its app...");
+
+    const std::int64_t deadline = NowNs() + kScreenDialTimeoutNs;
+    while (NowNs() < deadline) {
+        if (WaitForSingleObject(stopEvent, 0) != WAIT_TIMEOUT) {
+            return nullptr;
+        }
+        const auto accepted = listener.Accept(kAcceptPollMs);
+        if (!accepted) {
+            continue;
+        }
+        auto connection = std::make_unique<StreamConnection>(accepted->socket);
+        const Greeting greeting = greeter.Greet(*connection, accepted->fromThisPc);
+        if (greeting.result == Greeting::Result::Unpaired) {
+            std::printf("%s at %s is not paired: aum-companion pair --code <the code it shows>\n", greeting.caller.name.c_str(), accepted->peer.c_str());
+        } else if (greeting.result == Greeting::Result::Admitted && greeter.Welcome(*connection, greeting.caller)) {
+            hello = greeting.caller.hello;
+            return connection;
+        }
+    }
+    throw std::runtime_error("no paired screen dialled this PC in 15 minutes");
+}
+
+}  // namespace
+
+int RunMonitor(const Options& options) {
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SetConsoleCtrlHandler(OnConsoleControl, TRUE);
+
+    const std::wstring link = options.Text(L"link", L"adb");
+    if (link != L"adb" && link != L"network") {
+        throw std::runtime_error("--link is adb or network");
+    }
+    const bool overNetwork = link == L"network";
+    // Over Wi-Fi these checks reach the phone through adb on the same radio, and they stalled the picture for seconds at a time.
+    const bool phoneChecks = !overNetwork || options.Text(L"phone-checks") == L"on";
+    std::optional<Adb> adb;
+    if (phoneChecks) {
+        adb.emplace(Adb::Locate(options.Text(L"adb")), Narrow(options.Text(L"serial")));
+    } else {
+        std::puts("phone checks off, they stall the picture over Wi-Fi; --phone-checks on runs them");
+    }
+
+    if (overNetwork) {
+        std::string hello;
+        const auto connection = WaitForADiallingScreen(options, hello);
+        return connection ? StreamOrSayWhy(options, *connection, hello, LinkKind::Dialled, adb ? &*adb : nullptr) : 0;
+    }
+
+    // A copy left running from an earlier session would otherwise connect first and then be killed by the restart.
+    adb->Run(std::string("shell am force-stop ") + kAppPackage);
+    StreamListener listener(kStreamPort, ListenOn::ThisPcOnly);
+    adb->Run("reverse localabstract:" + std::string(kStreamSocketName) + " tcp:" + std::to_string(kStreamPort));
+    adb->Run(std::string("shell am start -n ") + kAppPackage + "/.MainActivity");
+    std::puts("waiting for the phone app...");
+    const auto accepted = listener.Accept(kPhoneConnectTimeoutMs);
+    if (!accepted) {
+        throw std::runtime_error("the phone app did not connect; is it installed and the screen unlocked?");
+    }
+    StreamConnection connection(accepted->socket);
+    return StreamOrSayWhy(options, connection, ReadHello(connection), LinkKind::Adb, &*adb);
+}
+
+int RunHandedSession(const Options& options) {
+    // Straight to the log: a session that is ended from outside should leave behind what it had to say.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const HandedLink handed = ReceiveHandedLink();
+    stopEvent = handed.stopEvent;
+    StreamConnection connection(handed.socket, handed.framing);
+    return StreamOrSayWhy(options, connection, handed.hello, LinkKind::Dialled, nullptr);
 }
 
 }  // namespace aum

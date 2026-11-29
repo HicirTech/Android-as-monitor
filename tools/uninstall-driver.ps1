@@ -1,9 +1,14 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-Removes everything tools\install-driver.ps1 added: the virtual adapter, the driver package and the certificate.
+Removes everything tools\install-driver.ps1 added: the virtual adapter, the driver package, the certificate and the firewall rules.
 #>
 $ErrorActionPreference = 'Stop'
+
+foreach ($rule in Get-NetFirewallRule -Group 'Android USB Monitor' -ErrorAction SilentlyContinue) {
+    Write-Host "removing firewall rule $($rule.DisplayName)"
+    $rule | Remove-NetFirewallRule
+}
 
 foreach ($device in Get-PnpDevice -InstanceId 'ROOT\ANDROIDUSBMONITOR\*' -ErrorAction SilentlyContinue) {
     Write-Host "removing device $($device.InstanceId)"

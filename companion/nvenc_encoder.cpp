@@ -10,11 +10,6 @@ namespace aum {
 
 namespace {
 
-// How many frames at the peak rate one frame may use. A single frame is what ultra low latency tuning defaults to, which
-// starves a full-screen change; the link is much faster than the peak rate, so the burst costs a millisecond or two.
-constexpr std::uint32_t kVbvFrames = 3;
-constexpr std::uint32_t kPeakToAverageRatio = 2;
-
 template <typename Parameters>
 void SetLowDelayStreamOptions(Parameters& codec) {
     codec.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -126,25 +121,20 @@ void NvencEncoder::OpenSession(ID3D11Device* device) {
 
 void NvencEncoder::InitializeEncoder() {
     const GUID codec = settings_.codec == VideoCodec::Hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
-    const std::uint32_t frameRateNum = static_cast<std::uint32_t>(settings_.refresh.numerator);
-    const std::uint32_t frameRateDen = static_cast<std::uint32_t>(settings_.refresh.denominator);
-
     NV_ENC_PRESET_CONFIG preset{};
     preset.version = NV_ENC_PRESET_CONFIG_VER;
     preset.presetCfg.version = NV_ENC_CONFIG_VER;
     Check(api_.nvEncGetEncodePresetConfigEx(session_, codec, NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), "nvEncGetEncodePresetConfigEx");
 
-    NV_ENC_CONFIG config = preset.presetCfg;
+    NV_ENC_CONFIG& config = config_;
+    config = preset.presetCfg;
     config.version = NV_ENC_CONFIG_VER;
     config.gopLength = NVENC_INFINITE_GOPLENGTH;
     config.frameIntervalP = 1;
     // Peak constrained VBR spends bits only when the picture changes; CBR would pad an idle desktop up to the full rate.
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-    config.rcParams.averageBitRate = settings_.bitrateBps;
-    config.rcParams.maxBitRate = settings_.bitrateBps * kPeakToAverageRatio;
-    const std::uint64_t vbvBits = std::uint64_t{config.rcParams.maxBitRate} * kVbvFrames * frameRateDen / frameRateNum;
-    config.rcParams.vbvBufferSize = static_cast<std::uint32_t>(vbvBits);
-    config.rcParams.vbvInitialDelay = static_cast<std::uint32_t>(vbvBits);
+    const EncoderRates rates = settings_.RatesAtStart();
+    Configure(rates);
     if (settings_.codec == VideoCodec::Hevc) {
         SetLowDelayStreamOptions(config.encodeCodecConfig.hevcConfig);
         SetColorSignalling(config.encodeCodecConfig.hevcConfig.hevcVUIParameters);
@@ -153,7 +143,7 @@ void NvencEncoder::InitializeEncoder() {
         SetColorSignalling(config.encodeCodecConfig.h264Config.h264VUIParameters);
     }
 
-    NV_ENC_INITIALIZE_PARAMS initialize{};
+    NV_ENC_INITIALIZE_PARAMS& initialize = initialize_;
     initialize.version = NV_ENC_INITIALIZE_PARAMS_VER;
     initialize.encodeGUID = codec;
     initialize.presetGUID = NV_ENC_PRESET_P1_GUID;
@@ -164,11 +154,31 @@ void NvencEncoder::InitializeEncoder() {
     initialize.darHeight = settings_.height;
     initialize.maxEncodeWidth = settings_.width;
     initialize.maxEncodeHeight = settings_.height;
-    initialize.frameRateNum = frameRateNum;
-    initialize.frameRateDen = frameRateDen;
+    initialize.frameRateNum = static_cast<std::uint32_t>(settings_.refresh.numerator);
+    initialize.frameRateDen = static_cast<std::uint32_t>(settings_.refresh.denominator);
     initialize.enablePTD = 1;
     initialize.encodeConfig = &config;
     Check(api_.nvEncInitializeEncoder(session_, &initialize), "nvEncInitializeEncoder");
+    appliedRates_ = rates;
+    wantedRates_ = rates;
+}
+
+void NvencEncoder::Configure(const EncoderRates& rates) {
+    config_.rcParams.averageBitRate = rates.averageBps;
+    config_.rcParams.maxBitRate = rates.peakBps;
+    // The buffer of the rate control is what one frame may use at most.
+    config_.rcParams.vbvBufferSize = rates.largestFrameBits;
+    config_.rcParams.vbvInitialDelay = rates.largestFrameBits;
+}
+
+void NvencEncoder::ApplyRates(const EncoderRates& rates) {
+    Configure(rates);
+    NV_ENC_RECONFIGURE_PARAMS reconfigure{};
+    reconfigure.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    reconfigure.reInitEncodeParams = initialize_;
+    reconfigure.reInitEncodeParams.encodeConfig = &config_;
+    Check(api_.nvEncReconfigureEncoder(session_, &reconfigure), "nvEncReconfigureEncoder");
+    appliedRates_ = rates;
 }
 
 NV_ENC_REGISTERED_PTR NvencEncoder::RegisteredResourceFor(ID3D11Texture2D* texture) {
@@ -201,6 +211,14 @@ void NvencEncoder::Run() {
     try {
         while (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, INFINITE) == WAIT_OBJECT_0) {
             while (const auto frame = pending_.Take()) {
+                EncoderRates wanted;
+                {
+                    const std::lock_guard lock(ratesMutex_);
+                    wanted = wantedRates_;
+                }
+                if (wanted != appliedRates_) {
+                    ApplyRates(wanted);
+                }
                 EncodeOne(*frame);
             }
         }

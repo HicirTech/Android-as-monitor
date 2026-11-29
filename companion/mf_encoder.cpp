@@ -150,8 +150,9 @@ void MfEncoder::ConfigureCodecApi() {
     SetUint32(api, CODECAPI_AVEncMPVGOPSize, static_cast<ULONG>(settings_.refresh.value() * 600), "GOP size");
     // CBR would pad an idle desktop up to the full bitrate; peak VBR spends bits only when the picture changes.
     SetUint32(api, CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR, "peak VBR rate control");
-    SetUint32(api, CODECAPI_AVEncCommonMaxBitRate, settings_.bitrateBps * 2, "peak bitrate");
-    SetUint32(api, CODECAPI_AVEncCommonMeanBitRate, settings_.bitrateBps, "mean bitrate");
+    appliedRates_ = settings_.RatesAtStart();
+    SetUint32(api, CODECAPI_AVEncCommonMaxBitRate, appliedRates_.peakBps, "peak bitrate");
+    SetUint32(api, CODECAPI_AVEncCommonMeanBitRate, appliedRates_.averageBps, "mean bitrate");
     SetUint32(api, CODECAPI_AVEncCommonQualityVsSpeed, 0, "fastest preset");
 }
 
@@ -160,7 +161,7 @@ void MfEncoder::ConfigureMediaTypes() {
     ThrowIfFailed(MFCreateMediaType(&outputType), "MFCreateMediaType");
     ThrowIfFailed(outputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video), "output major type");
     ThrowIfFailed(outputType->SetGUID(MF_MT_SUBTYPE, SubtypeOf(settings_.codec)), "output subtype");
-    ThrowIfFailed(outputType->SetUINT32(MF_MT_AVG_BITRATE, settings_.bitrateBps), "output bitrate");
+    ThrowIfFailed(outputType->SetUINT32(MF_MT_AVG_BITRATE, settings_.RatesAtStart().averageBps), "output bitrate");
     ThrowIfFailed(MFSetAttributeSize(outputType.Get(), MF_MT_FRAME_SIZE, settings_.width, settings_.height), "output size");
     ThrowIfFailed(MFSetAttributeRatio(outputType.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(settings_.refresh.numerator), static_cast<UINT32>(settings_.refresh.denominator)), "output rate");
     ThrowIfFailed(outputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive), "output interlace");
@@ -180,6 +181,23 @@ void MfEncoder::ConfigureMediaTypes() {
     ThrowIfFailed(MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(settings_.refresh.numerator), static_cast<UINT32>(settings_.refresh.denominator)), "input rate");
     ThrowIfFailed(inputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive), "input interlace");
     ThrowIfFailed(transform_->SetInputType(inputStream_, inputType.Get(), 0), "SetInputType");
+}
+
+void MfEncoder::SetRates(const EncoderRates& rates) {
+    if (rates == appliedRates_) {
+        return;
+    }
+    appliedRates_ = rates;
+    // Hardware transforms take these while they run; one that does not keeps what it has.
+    VARIANT value;
+    VariantInit(&value);
+    value.vt = VT_UI4;
+    value.ulVal = rates.peakBps;
+    codecApi_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &value);
+    value.ulVal = rates.averageBps;
+    codecApi_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value);
+    value.ulVal = rates.largestFrameBits / 8;
+    codecApi_->SetValue(&CODECAPI_AVEncCommonBufferSize, &value);
 }
 
 bool MfEncoder::Submit(ID3D11Texture2D* nv12, std::uint64_t frameId, bool forceKeyframe) {

@@ -138,7 +138,7 @@ NTSTATUS DeviceContext::Plug(const aum::ControlRequest& request, aum::ControlRes
     monitor_ = createOut.MonitorObject;
     response.osAdapterLuid = arrival.OsAdapterLuid;
     response.osTargetId = arrival.OsTargetId;
-    const aum::Rational refresh = aum::RefreshRate(*timing);
+    const aum::Rational refresh = aum::StatedRefreshRate(*timing);
     LogEvent(L"monitor: plugged %ux%u at %llu/%llu Hz, %ux%u mm", timing->hActive, timing->vActive, refresh.numerator,
              refresh.denominator, timing->widthMm, timing->heightMm);
     return STATUS_SUCCESS;

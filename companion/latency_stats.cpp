@@ -8,7 +8,9 @@
 
 namespace aum {
 
-// A new minimum-RTT clock sample is trusted immediately; older ones expire so that drift cannot accumulate.
+// The clocks are compared by the fastest way there and the fastest way back among the pings of the last seconds, each on its
+// own: a ping that stood behind a frame on its way there can still have had the fastest way back, and one with the fastest
+// round trip need not have had the fastest way there. Samples expire so that drift cannot accumulate.
 static constexpr std::int64_t kClockSampleLifetimeNs = 5'000'000'000;
 
 // "n/a" for a stage with no samples: a zero would read as no latency at all, and not every phone reports every stage.
@@ -107,11 +109,20 @@ void LatencyStats::OnSent(std::uint64_t frameId, std::int64_t sentNs) {
 void LatencyStats::OnPhoneStats(std::uint64_t frameId, const FrameStatsPayload& phone) {
     const std::lock_guard lock(mutex_);
     const Trace& trace = Slot(frameId);
-    if (trace.frameId != frameId || trace.sentNs == 0 || bestRttNs_ == INT64_MAX) {
+    if (trace.frameId != frameId || trace.sentNs == 0 || clockSamples_.empty()) {
         return;
     }
     const double link = Ms(phone.receivedNs - phoneMinusPcNs_ - trace.sentNs);
-    const double decode = Ms(phone.decodedNs - phone.receivedNs);
+    if (phone.decodedNs == 0) {
+        // It arrived, and that is all there is to measure: counting it as decoded would hide that the screen cannot keep up.
+        for (Window* window : {&second_, &whole_}) {
+            window->link.push_back(link);
+            ++window->skipped;
+        }
+        return;
+    }
+    // A screen that holds a frame back before it decodes it, to show it with its sound, says when it handed the frame over.
+    const double decode = Ms(phone.decodedNs - std::max(phone.queuedNs, phone.receivedNs));
     const double toDecoded = Ms(phone.decodedNs - phoneMinusPcNs_ - trace.capturedNs);
     decodedRate_.Add(NowNs());
     for (Window* window : {&second_, &whole_}) {
@@ -143,12 +154,30 @@ void LatencyStats::OnPhoneStats(std::uint64_t frameId, const FrameStatsPayload& 
 
 void LatencyStats::OnPong(std::int64_t pingSentNs, std::int64_t phoneNs, std::int64_t receivedNs) {
     const std::lock_guard lock(mutex_);
-    const std::int64_t rtt = receivedNs - pingSentNs;
-    if (rtt <= bestRttNs_ || receivedNs - bestRttAtNs_ > kClockSampleLifetimeNs) {
-        bestRttNs_ = rtt;
-        bestRttAtNs_ = receivedNs;
-        phoneMinusPcNs_ = phoneNs - (pingSentNs + rtt / 2);
+    clockSamples_.push_back({receivedNs, phoneNs - pingSentNs, receivedNs - phoneNs});
+    while (receivedNs - clockSamples_.front().atNs > kClockSampleLifetimeNs) {
+        clockSamples_.pop_front();
     }
+    std::int64_t fastestThereNs = INT64_MAX;
+    std::int64_t fastestBackNs = INT64_MAX;
+    for (const ClockSample& sample : clockSamples_) {
+        fastestThereNs = std::min(fastestThereNs, sample.thereNs);
+        fastestBackNs = std::min(fastestBackNs, sample.backNs);
+    }
+    // The two ways are taken to be equally long. Whatever they differ by, a time on the screen's clock less the link's delay is
+    // counted from the fastest way there alone.
+    linkDelayNs_ = (fastestThereNs + fastestBackNs) / 2;
+    phoneMinusPcNs_ = fastestThereNs - linkDelayNs_;
+}
+
+std::optional<std::int64_t> LatencyStats::PcTimeOf(std::int64_t phoneNs) {
+    const std::lock_guard lock(mutex_);
+    return clockSamples_.empty() ? std::nullopt : std::optional<std::int64_t>(phoneNs - phoneMinusPcNs_);
+}
+
+std::int64_t LatencyStats::LinkDelayNs() {
+    const std::lock_guard lock(mutex_);
+    return linkDelayNs_;
 }
 
 void LatencyStats::PrintSecond(double refreshHz) {
