@@ -200,6 +200,51 @@ static void AMalformedDisplayIdFallsBackToTheBaseBlock() {
     expectBase(truncated, "an extension past the end of the data is not read");
 }
 
+// Windows loses count of the syncs of a display whose rate has a large numerator, so the driver states a small fraction.
+static void TheStatedRateIsTheNearestFractionWithASmallNumerator() {
+    struct Case { Rational rate; Rational stated; };
+    const Case cases[] = {
+        {{120, 1}, {120, 1}},
+        {{12004, 25}, {12004, 25}},
+        {{120000, 1001}, {23017, 192}},
+        // A screen that measures its own rate reports one that no timing hits exactly, so its EDID holds a pixel clock over the
+        // pixels of a frame: a car at 59.99901 Hz, 60.00198 Hz and 60.00496 Hz, composed at twice that.
+        {{319190000, 2659961}, {120, 1}},
+        {{146405000, 1220001}, {24961, 208}},
+        {{22562000, 188001}, {12001, 100}},
+    };
+    for (const Case& c : cases) {
+        const std::string label = "rate " + std::to_string(c.rate.numerator) + "/" + std::to_string(c.rate.denominator);
+        const Rational stated = CompactRate(c.rate, kMaxStatedRateNumerator);
+        Check(stated.numerator == c.stated.numerator && stated.denominator == c.stated.denominator,
+              label + " is stated as " + std::to_string(stated.numerator) + "/" + std::to_string(stated.denominator));
+
+        // Every other fraction that is allowed, at its nearest numerator, is at least as far away.
+        const double error = std::abs(stated.value() - c.rate.value());
+        for (std::uint64_t denominator = 1; denominator <= kMaxStatedRateNumerator; ++denominator) {
+            const std::uint64_t numerator = std::min(static_cast<std::uint64_t>(std::llround(c.rate.value() * static_cast<double>(denominator))), kMaxStatedRateNumerator);
+            const double otherError = std::abs(static_cast<double>(numerator) / static_cast<double>(denominator) - c.rate.value());
+            if (otherError < error - 1e-10) {
+                Check(false, label + " is nearer to " + std::to_string(numerator) + "/" + std::to_string(denominator));
+                break;
+            }
+        }
+    }
+
+    const Rational beyond = CompactRate({kMaxStatedRateNumerator * 2, 1}, kMaxStatedRateNumerator);
+    Check(beyond.numerator == kMaxStatedRateNumerator && beyond.denominator == 1, "a rate above the largest numerator is held at it");
+}
+
+static void TheDriverStatesTheRateOfAnInexactTimingCompactly() {
+    // 59.99901 Hz is what a car's browser measured; twice that is the rate Windows composes at.
+    const auto edid = BuildEdid(Panel(1922, 1080, 2 * 59.99901, 332.3, 186.7));
+    const auto timing = ParseNativeTiming(edid.data(), edid.size());
+    Check(timing.has_value() && RefreshRate(*timing).numerator > kMaxStatedRateNumerator, "no timing hits this rate exactly");
+    const Rational stated = StatedRefreshRate(*timing);
+    Check(stated.numerator <= kMaxStatedRateNumerator, "the stated rate has a small numerator");
+    Check(std::abs(stated.value() - 2 * 59.99901) < 0.01, "and stays within the tolerance of the native mode check, at " + std::to_string(stated.value()));
+}
+
 static void UnrepresentablePanelsFailLoudly() {
     bool threw = false;
     try {
@@ -221,6 +266,8 @@ int main() {
     PanelsWithinTheDetailedTimingClockNeedNoDisplayId();
     TheDisplayIdTimingIsFoundBehindOtherDataBlocks();
     AMalformedDisplayIdFallsBackToTheBaseBlock();
+    TheStatedRateIsTheNearestFractionWithASmallNumerator();
+    TheDriverStatesTheRateOfAnInexactTimingCompactly();
     UnrepresentablePanelsFailLoudly();
     std::printf(failures == 0 ? "edid tests passed\n" : "%d edid checks failed\n", failures);
     return failures == 0 ? 0 : 1;

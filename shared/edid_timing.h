@@ -46,6 +46,53 @@ inline Rational RefreshRate(const DetailedTiming& timing) {
     return Reduce(timing.pixelClockHz, timing.hTotal() * timing.vTotal());
 }
 
+// Windows counts an indirect display's vertical syncs as clock * numerator / (denominator * ticks per second), in 64 bits. A
+// numerator the size of a pixel clock takes that past 2^63 within an hour of the PC starting. From then on the count and the sync
+// times are wrong, and a desktop shared with another monitor was seen to reach the display once in two seconds.
+inline constexpr std::uint64_t kMaxStatedRateNumerator = 25'000;
+// That clock has 10 million ticks a second on current Windows versions.
+static_assert(kMaxStatedRateNumerator * 10'000'000 * (366ull * 24 * 60 * 60) < (1ull << 63), "a stated rate has to last for a year without a restart");
+
+// The fraction nearest to `rate` whose numerator is at most `maxNumerator`, for a rate of 1 or more.
+inline Rational CompactRate(Rational rate, std::uint64_t maxNumerator) {
+    // How far a candidate is from the rate, counted in steps of 1 / (its denominator * the rate's denominator).
+    const auto distance = [&rate](const Rational& candidate) {
+        const std::uint64_t left = candidate.numerator * rate.denominator;
+        const std::uint64_t right = rate.numerator * candidate.denominator;
+        return left > right ? left - right : right - left;
+    };
+
+    // The convergents of the rate's continued fraction: each is nearer than every fraction with smaller terms.
+    Rational previous{1, 0};
+    Rational current{rate.numerator / rate.denominator, 1};
+    if (current.numerator > maxNumerator) {
+        return {maxNumerator, 1};
+    }
+    std::uint64_t dividend = rate.denominator;
+    std::uint64_t remainder = rate.numerator % rate.denominator;
+    while (remainder != 0) {
+        const std::uint64_t term = dividend / remainder;
+        const Rational next{term * current.numerator + previous.numerator, term * current.denominator + previous.denominator};
+        if (next.numerator > maxNumerator) {
+            // Part of the way to the next convergent may still fit, and can be nearer than the current one.
+            const std::uint64_t steps = (maxNumerator - previous.numerator) / current.numerator;
+            const Rational partial{steps * current.numerator + previous.numerator, steps * current.denominator + previous.denominator};
+            return steps > 0 && distance(partial) * current.denominator < distance(current) * partial.denominator ? partial : current;
+        }
+        previous = current;
+        current = next;
+        const std::uint64_t rest = dividend % remainder;
+        dividend = remainder;
+        remainder = rest;
+    }
+    return current;
+}
+
+// The refresh rate a driver states to Windows for this timing.
+inline Rational StatedRefreshRate(const DetailedTiming& timing) {
+    return CompactRate(RefreshRate(timing), kMaxStatedRateNumerator);
+}
+
 inline bool HasValidChecksum(const std::uint8_t* block) {
     std::uint8_t sum = 0;
     for (std::size_t i = 0; i < kEdidBlockSize; ++i) {
