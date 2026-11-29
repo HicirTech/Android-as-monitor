@@ -3,6 +3,7 @@
 #include "color_converter.h"
 #include "frame_source.h"
 #include "latency_stats.h"
+#include "link_rate_control.h"
 #include "video_encoder.h"
 
 #include <array>
@@ -22,6 +23,8 @@ public:
 
     const std::wstring& EncoderName() const { return encoder_->Name(); }
     void RequestKeyframe() { keyframeRequested_ = true; }
+    // Lets what the link carries set the encoder's rates and hold frames back; before Run.
+    void FollowLink(LinkRateControl* control) { linkRate_ = control; }
 
     // Runs until `stopEvent` is signalled.
     void Run(HANDLE stopEvent);
@@ -33,6 +36,7 @@ private:
     FrameSource& source_;
     LatencyStats& stats_;
     PacketSink sink_;
+    LinkRateControl* linkRate_ = nullptr;
     ColorConverter converter_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> captureTexture_;
     std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, kInputTextureCount> inputTextures_;

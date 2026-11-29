@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -28,6 +30,18 @@ public:
     double Number(const wchar_t* name, double fallback) const {
         const auto found = values_.find(name);
         return found == values_.end() ? fallback : std::stod(found->second);
+    }
+
+    // Every pair except the named ones, as --name value, for handing on to another command.
+    std::vector<std::wstring> Without(std::initializer_list<const wchar_t*> names) const {
+        std::vector<std::wstring> rest;
+        for (const auto& [name, value] : values_) {
+            if (std::none_of(names.begin(), names.end(), [&](const wchar_t* left) { return name == left; })) {
+                rest.push_back(L"--" + name);
+                rest.push_back(value);
+            }
+        }
+        return rest;
     }
 
 private:

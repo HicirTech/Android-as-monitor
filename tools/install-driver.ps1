@@ -2,6 +2,7 @@
 <#
 .SYNOPSIS
 Installs the display driver: trusts its local test certificate, adds the driver package, creates the virtual adapter.
+Then lets screens reach this PC through Windows Firewall.
 
 .DESCRIPTION
 Run from an elevated PowerShell. Rerun after every driver rebuild, with the companion stopped.
@@ -41,6 +42,23 @@ if ($device) {
     Write-Host 'restarting the virtual adapter so that it loads this build'
     & pnputil.exe /restart-device $device.InstanceId
 }
+
+Write-Host 'letting screens through Windows Firewall'
+# Screens dial the PC, so Windows has to let them in: on the port they dial and look for the PC on, and on the port pages are
+# served on. kStreamPort and kWebPort in shared\stream_protocol.h. By port, not by program, so that it does not matter where the
+# programs are started from: a path on a network share is not one a program rule can be relied on to match.
+$streamPort = 27183
+$webPort = 27190
+$firewallGroup = 'Android USB Monitor'
+Get-NetFirewallRule -Group $firewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+$rule = @{ Group = $firewallGroup; Direction = 'Inbound'; Action = 'Allow' }
+New-NetFirewallRule @rule -DisplayName "$firewallGroup (screens)" -Protocol TCP -LocalPort $streamPort, $webPort -Profile Private, Domain | Out-Null
+New-NetFirewallRule @rule -DisplayName "$firewallGroup (finding the PC)" -Protocol UDP -LocalPort $streamPort -Profile Private, Domain | Out-Null
+# A phone's USB tethering is a network Windows calls public. On such a network only a cable counts, and only that network's own
+# addresses, so that the port stays shut on public Wi-Fi.
+$overCable = @{ Profile = 'Public'; InterfaceType = 'Wired'; RemoteAddress = 'LocalSubnet' }
+New-NetFirewallRule @rule @overCable -DisplayName "$firewallGroup (screens over a cable)" -Protocol TCP -LocalPort $streamPort | Out-Null
+New-NetFirewallRule @rule @overCable -DisplayName "$firewallGroup (finding the PC over a cable)" -Protocol UDP -LocalPort $streamPort | Out-Null
 
 Get-PnpDevice -InstanceId 'ROOT\ANDROIDUSBMONITOR\*' | Format-Table Status, Class, FriendlyName, InstanceId -AutoSize
 Write-Host 'driver events:'

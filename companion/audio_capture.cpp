@@ -89,7 +89,8 @@ AudioCapture::AudioCapture(const std::wstring& endpointName, Sink sink) : sink_(
     sampleRate_ = mix->nSamplesPerSec;
     channels_ = mix->nChannels;
 
-    static constexpr REFERENCE_TIME kBufferDuration100ns = 200'000;
+    // Room for the sound of a second: while the link holds a send up, nothing that was played may be lost.
+    static constexpr REFERENCE_TIME kBufferDuration100ns = 10'000'000;
     const HRESULT initialized = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                                    kBufferDuration100ns, 0, mix, nullptr);
     CoTaskMemFree(mix);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "encoder_rates.h"
 #include "gpu.h"
 
 #include "../shared/edid_timing.h"
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace aum {
@@ -22,7 +24,12 @@ struct EncoderSettings {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     Rational refresh{};
+    // What the picture gets on a link that carries any amount.
     std::uint32_t bitrateBps = 0;
+    // Where the encoder starts when something sets its rates as it runs.
+    std::optional<EncoderRates> startRates;
+
+    EncoderRates RatesAtStart() const { return startRates ? *startRates : RatesWithoutLinkLimit(bitrateBps, refresh); }
 };
 
 struct EncodedFrame {
@@ -44,6 +51,8 @@ public:
     virtual bool CanAccept() const = 0;
     // True when this frame took the place of one that was still waiting to be encoded.
     virtual bool Submit(ID3D11Texture2D* nv12, std::uint64_t frameId, bool forceKeyframe) = 0;
+    // Takes effect with the next frame that is encoded; no keyframe is needed for it.
+    virtual void SetRates(const EncoderRates& rates) = 0;
 };
 
 std::unique_ptr<VideoEncoder> CreateVideoEncoder(GpuDevice& gpu, const EncoderSettings& settings, EncodedFrameHandler onFrame);

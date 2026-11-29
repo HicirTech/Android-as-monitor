@@ -25,6 +25,7 @@ public:
     const std::wstring& Name() const override { return name_; }
     bool CanAccept() const override { return pendingInputRequests_.load() > 0; }
     bool Submit(ID3D11Texture2D* nv12, std::uint64_t frameId, bool forceKeyframe) override;
+    void SetRates(const EncoderRates& rates) override;
 
 private:
     void CreateTransform(LUID adapter);
@@ -36,6 +37,7 @@ private:
 
     GpuDevice& gpu_;
     EncoderSettings settings_;
+    EncoderRates appliedRates_;
     EncodedFrameHandler onFrame_;
     std::wstring name_;
     Microsoft::WRL::ComPtr<IMFTransform> transform_;

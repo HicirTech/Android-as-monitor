@@ -9,9 +9,12 @@
 #include "video_pipeline.h"
 #include "win_error.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 namespace aum {
 
@@ -50,8 +53,7 @@ int RunEncoderBench(const Options& options) {
     if (!ddaOutput.empty()) {
         source = std::make_unique<DdaSource>(gpu, ddaOutput);
     } else {
-        const PatternKind pattern = options.Text(L"pattern", L"bands") == L"scroll" ? PatternKind::ScrollingDetail : PatternKind::PixelBands;
-        source = std::make_unique<PatternSource>(gpu, width, height, refresh, pattern);
+        source = std::make_unique<PatternSource>(gpu, width, height, refresh, PatternNamed(options.Text(L"pattern", L"bands")));
     }
 
     EncoderSettings settings;
@@ -60,6 +62,11 @@ int RunEncoderBench(const Options& options) {
     settings.height = height;
     settings.refresh = refresh;
     settings.bitrateBps = static_cast<std::uint32_t>(options.Number(L"bitrate-mbps", 100) * 1'000'000);
+    // The peak rate and the largest frame as a link of limited rate sets them, in place of those of a link without limit.
+    EncoderRates rates = settings.RatesAtStart();
+    rates.peakBps = static_cast<std::uint32_t>(options.Number(L"peak-mbps", rates.peakBps / 1e6) * 1'000'000);
+    rates.largestFrameBits = static_cast<std::uint32_t>(options.Number(L"largest-frame-kbit", rates.largestFrameBits / 1e3) * 1'000);
+    settings.startRates = rates;
 
     FILE* dump = nullptr;
     const std::wstring dumpPath = options.Text(L"dump");
@@ -68,7 +75,13 @@ int RunEncoderBench(const Options& options) {
     }
 
     LatencyStats stats(nullptr);
+    std::mutex sizesMutex;
+    std::vector<std::uint32_t> sizes;
     VideoPipeline pipeline(gpu, *source, settings, stats, [&](const EncodedFrame& frame) {
+        {
+            const std::lock_guard lock(sizesMutex);
+            sizes.push_back(frame.size);
+        }
         if (dump) {
             std::fwrite(frame.data, 1, frame.size, dump);
             if (frame.frameId < 3) {
@@ -79,8 +92,9 @@ int RunEncoderBench(const Options& options) {
         return true;
     });
 
-    std::printf("GPU %s, encoder %s, %ux%u at %.3f Hz, %s, %u Mbps\n", Narrow(DescribeAdapter(adapter)).c_str(), Narrow(pipeline.EncoderName()).c_str(),
-                width, height, refresh.value(), MimeType(settings.codec), settings.bitrateBps / 1'000'000);
+    std::printf("GPU %s, encoder %s, %ux%u at %.3f Hz, %s, %.1f Mbps, at most %.1f Mbps for a while and %u kbit in one frame\n", Narrow(DescribeAdapter(adapter)).c_str(),
+                Narrow(pipeline.EncoderName()).c_str(), width, height, refresh.value(), MimeType(settings.codec), rates.averageBps / 1e6, rates.peakBps / 1e6,
+                rates.largestFrameBits / 1000);
 
     const HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     const int keyframeAtSecond = static_cast<int>(options.Number(L"keyframe-at-second", 0));
@@ -102,6 +116,18 @@ int RunEncoderBench(const Options& options) {
     const RunSummary summary = stats.Summarize();
     std::printf("captured %.1f fps, encoded %.1f fps, %.1f Mbps, dropped before encode %llu\n", summary.capturedFps, summary.encodedFps,
                 summary.megabitsPerSecond, summary.droppedBeforeEncode);
+    {
+        // The first second holds the keyframe and the encoder finding its level.
+        const std::lock_guard lock(sizesMutex);
+        const auto firstCounted = static_cast<std::size_t>(refresh.value());
+        if (sizes.size() > firstCounted) {
+            sizes.erase(sizes.begin(), sizes.begin() + static_cast<std::ptrdiff_t>(firstCounted));
+            std::sort(sizes.begin(), sizes.end());
+            const auto kbitAt = [&](double share) { return sizes[std::min(sizes.size() - 1, static_cast<std::size_t>(share * static_cast<double>(sizes.size())))] / 125.0; };
+            std::printf("frames after the first second, kbit: p10 %.0f, p50 %.0f, p90 %.0f, p99 %.0f, largest %.0f\n", kbitAt(0.1), kbitAt(0.5), kbitAt(0.9), kbitAt(0.99),
+                        sizes.back() / 125.0);
+        }
+    }
     CloseHandle(stop);
     if (dump) {
         std::fclose(dump);

@@ -15,6 +15,8 @@ static constexpr std::uint32_t kBackground = 0xFF202020;
 static constexpr std::uint32_t kBarWidth = 32;
 static constexpr std::uint32_t kBarStepPixels = 8;
 static constexpr std::uint32_t kScrollStepPixels = 7;
+// A wandering scroll steps by anything from one pixel to this many.
+static constexpr std::uint32_t kLargestWanderStepPixels = 48;
 static constexpr std::uint32_t kDetailBlockPixels = 3;
 // Sleeping the last stretch is too coarse for an 8 ms frame, so the end of the wait spins.
 static constexpr std::int64_t kSpinBeforeTickNs = 1'500'000;
@@ -129,7 +131,10 @@ void PatternSource::DrawPixelBands(ID3D11Texture2D* target) {
 }
 
 void PatternSource::DrawScrollingDetail(ID3D11Texture2D* target) {
-    const std::uint32_t offset = static_cast<std::uint32_t>((frameIndex_ * kScrollStepPixels) % width_);
+    // A wandering step is the same for the same frame in every run.
+    const std::uint32_t step = kind_ == PatternKind::WanderingDetail ? 1 + static_cast<std::uint32_t>((frameIndex_ * 2654435761u) >> 7) % kLargestWanderStepPixels : kScrollStepPixels;
+    scrolledPixels_ = (scrolledPixels_ + step) % width_;
+    const std::uint32_t offset = scrolledPixels_;
     const D3D11_BOX source{offset, 0, 0, offset + width_, height_, 1};
     gpu_.context->CopySubresourceRegion(target, 0, 0, 0, 0, staticFrame_.Get(), 0, &source);
 }

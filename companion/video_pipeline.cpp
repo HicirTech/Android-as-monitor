@@ -25,7 +25,11 @@ VideoPipeline::VideoPipeline(GpuDevice& gpu, FrameSource& source, const EncoderS
     }
 
     encoder_ = CreateVideoEncoder(gpu_, settings, [this](const EncodedFrame& output) {
-        stats_.OnEncoded(output.frameId, NowNs(), output.size);
+        const std::int64_t encodedNs = NowNs();
+        stats_.OnEncoded(output.frameId, encodedNs, output.size);
+        if (linkRate_) {
+            linkRate_->OnFrameReady(output.frameId, encodedNs, output.size);
+        }
         if (sink_(output)) {
             stats_.OnSent(output.frameId, NowNs());
         }
@@ -43,7 +47,10 @@ void VideoPipeline::Run(HANDLE stopEvent) {
         const std::int64_t pickedUpNs = NowNs();
         stats_.OnCaptured();
 
-        if (!encoder_->CanAccept()) {
+        if (linkRate_) {
+            encoder_->SetRates(linkRate_->Rates());
+        }
+        if (!encoder_->CanAccept() || (linkRate_ && !linkRate_->HasRoom(pickedUpNs))) {
             stats_.OnDroppedBeforeEncode();
             continue;
         }

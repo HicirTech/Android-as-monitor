@@ -20,6 +20,9 @@ struct ActiveDisplay {
     RECT desktopRect;
     std::uint32_t vSyncNumerator;
     std::uint32_t vSyncDenominator;
+
+    // Zero when Windows states no rate.
+    double RefreshHz() const { return vSyncDenominator ? static_cast<double>(vSyncNumerator) / vSyncDenominator : 0; }
 };
 
 struct DisplayMode {
