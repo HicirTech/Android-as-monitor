@@ -44,6 +44,14 @@ export class FramePacer {
     return { frame: shown ? shown.frame : null, late: Boolean(shown) && late, skipped };
   }
 
+  // Every frame still waiting, handed back because the picture starts over and none of them will be shown.
+  drain() {
+    const frames = this.#waiting.map((entry) => entry.frame);
+    this.#waiting = [];
+    this.#restartJudgingRoom();
+    return frames;
+  }
+
   // A frame running a vsync late could have had the earlier one. Going back costs a skipped frame, so it is only worth it once even
   // the latest of the last frames clears that vsync by half of how much they jitter. Closer than that they would soon miss it again.
   #hasRoomForTheEarlierVsync(roomMs) {

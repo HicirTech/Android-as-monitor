@@ -1,4 +1,4 @@
-// The stream protocol of shared/stream_protocol.h, shared by the browser client and tools/browser-relay.ts.
+// The stream protocol of shared/stream_protocol.h as a page speaks it: each packet in a WebSocket message of its own.
 // Mirrored in android/app/src/main/java/dev/androidusbmonitor/Wire.kt.
 
 export const HEADER_BYTES = 16;
@@ -13,13 +13,13 @@ export const PacketType = Object.freeze({
   Pong: 7,
   FrameStats: 8,
   KeyframeRequest: 9,
+  Challenge: 10,
+  Welcome: 11,
+  Goodbye: 12,
+  FrameArrived: 13,
 });
 
 export const FLAG_KEYFRAME = 0x01;
-
-// A screen offers its key as the WebSocket subprotocol `${KEY_PROTOCOL_PREFIX}<key>`, which keeps the key out of URLs and so out
-// of proxy logs. The page itself carries it in its fragment, which browsers never send.
-export const KEY_PROTOCOL_PREFIX = "aum-key-";
 
 export function encodePacket(type, flags, timestamp, payload = new Uint8Array(0)) {
   const packet = new Uint8Array(HEADER_BYTES + payload.byteLength);
@@ -48,30 +48,6 @@ export function decodePacket(bytes) {
     timestamp: view.getBigUint64(8, true),
     payload: bytes.subarray(HEADER_BYTES),
   };
-}
-
-// Cuts a TCP byte stream into whole packets, whatever sizes the chunks arrive in.
-export class PacketSplitter {
-  #buffer = new Uint8Array(0);
-
-  push(chunk) {
-    const joined = new Uint8Array(this.#buffer.byteLength + chunk.byteLength);
-    joined.set(this.#buffer, 0);
-    joined.set(chunk, this.#buffer.byteLength);
-    const packets = [];
-    let offset = 0;
-    while (joined.byteLength - offset >= HEADER_BYTES) {
-      const length = new DataView(joined.buffer, offset + 4, 4).getUint32(0, true);
-      const end = offset + HEADER_BYTES + length;
-      if (end > joined.byteLength) {
-        break;
-      }
-      packets.push(joined.slice(offset, end));
-      offset = end;
-    }
-    this.#buffer = joined.slice(offset);
-    return packets;
-  }
 }
 
 export function int64Payload(values) {

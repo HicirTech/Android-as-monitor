@@ -61,4 +61,12 @@ describe("frame pacing", () => {
     const log = play(times, 25);
     expect(skippedIds(log)).toEqual([]);
   });
+
+  test("frames that wait are handed back when the picture starts over, and none is shown afterwards", () => {
+    const pacer = new FramePacer();
+    pacer.add("first", 1);
+    pacer.add("second", 2);
+    expect(pacer.drain()).toEqual(["first", "second"]);
+    expect(pacer.next(PERIOD)).toEqual({ frame: null, late: false, skipped: [] });
+  });
 });
